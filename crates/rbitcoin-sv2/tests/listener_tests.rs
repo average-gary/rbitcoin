@@ -3,6 +3,7 @@ use common_messages_sv2::{
     SetupConnectionError, SetupConnectionSuccess, MESSAGE_TYPE_SETUP_CONNECTION_ERROR,
     MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
 };
+use rbitcoin_sv2::messages::REQUIRES_JOB_VALIDATION;
 use rbitcoin_sv2::testutil::TpClient;
 use rbitcoin_sv2::{
     run_sv2_tp, MAX_IDLE_TIMEOUT, MAX_SESSIONS, MAX_SESSIONS_PER_NETGROUP, MAX_STALE_GRACE,
@@ -138,6 +139,12 @@ async fn netgroup_sessions_out_of_range_is_refused() {
     }
 }
 
+async fn expect_success(c: &mut TpClient) -> SetupConnectionSuccess {
+    let mut f = c.recv().await.expect("setup reply");
+    assert_eq!(f.msg_type, MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS);
+    binary_sv2::from_bytes(&mut f.payload).expect("decode")
+}
+
 /// One netgroup takes at most half the table, so idle clients from one
 /// network cannot lock out a miner from another. The newcomer is refused;
 /// existing sessions are not touched.
@@ -195,6 +202,16 @@ async fn setup_connection_success_errors_and_session_cap() {
     drop(live);
 
     let mut c = connect_when_free(v4, pk).await;
+    c.setup_connection(TDP, 2, 2, REQUIRES_JOB_VALIDATION)
+        .await
+        .unwrap();
+    assert_eq!(
+        expect_success(&mut c).await.flags,
+        REQUIRES_JOB_VALIDATION,
+        "REQUIRES_JOB_VALIDATION is accepted and echoed"
+    );
+
+    let mut c = connect_when_free(v4, pk).await;
     c.setup_connection(TDP, 2, 2, 0b101).await.unwrap();
     expect_error(&mut c, 0b101, "unsupported-feature-flags").await;
 
@@ -232,9 +249,7 @@ async fn authority_key_prints_in_key_utils_base58check() {
         .await
         .expect("handshake against the printed key");
     c.setup_connection(TDP, 2, 2, 0).await.unwrap();
-    let mut f = c.recv().await.expect("setup reply");
-    assert_eq!(f.msg_type, MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS);
-    let _: SetupConnectionSuccess = binary_sv2::from_bytes(&mut f.payload).expect("decode");
+    expect_success(&mut c).await;
     tp.shutdown().await;
 }
 
@@ -273,8 +288,7 @@ async fn silent_sockets_are_dropped_at_the_setup_deadline() {
 
     let mut c = connect_when_free(addr, pk).await;
     c.setup_connection(TDP, 2, 2, 0).await.unwrap();
-    let f = c.recv().await.expect("setup reply");
-    assert_eq!(f.msg_type, MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS);
+    expect_success(&mut c).await;
     tp.shutdown().await;
 }
 
