@@ -1,25 +1,28 @@
 # Client interfaces
 
-Which wallet or Lightning node to point here, and the server string it expects: [`docs/wallets.md`](../wallets.md) and [`docs/lightning.md`](../lightning.md).
-
-This file is the listener behavior.
+Which wallet or Lightning node to point here, and the server string it
+expects: [`docs/wallets.md`](../wallets.md) and
+[`docs/lightning.md`](../lightning.md). This file is the listener
+behavior.
 
 ## Electrum
 
-Internet-facing Electrum is supported as a **wallet-client backend** (Electrum, Sparrow, similar). Bind plain TCP (public or loopback), terminate **TLS at a reverse proxy**, and rely on the node’s **app DoS limits** always being on.
+Internet-facing Electrum is supported as a **wallet-client backend** (Electrum,
+Sparrow, similar): bind plain TCP (public or loopback), terminate **TLS at a
+reverse proxy**, and rely on the node’s **app DoS limits** always being on. A
+loopback-only bind is convenient with a local proxy, but it is **not** the
+security model by itself.
 
-A loopback-only bind is convenient with a local proxy, but it is **not** the security model by itself.
+**`--sh-index` is required for scripthash/address history.** Without it those
+methods return `scripthash index disabled`; the listener still binds.
 
-**`--sh-index` is required for scripthash/address history.** Without it those methods return `scripthash index disabled`; the listener still binds.
+`server.version[0]` is `rbitcoin-electrs <ver> electrumx` so Cake Wallet
+`getNodeIsElectrs()` probes silent-payment tweaks, and Sparrow and
+BlueWallet send JSON-RPC batches. Other tweaks clients
+do not need that substring. This node is not electrs. See `COMPAT.md`.
 
-RPC `getindexinfo` lists the index as `scripthashindex` and says how far history reads reach ([`docs/rpc.md`](../rpc.md)).
-
-`server.version[0]` is `rbitcoin-electrs <ver> electrumx` so Cake Wallet `getNodeIsElectrs()` probes silent-payment tweaks, and Sparrow and BlueWallet send JSON-RPC batches. Other tweaks clients do not need that substring.
-
-This node is not electrs. See `COMPAT.md`.
-
-The listener is not a search-box explorer. It serves clients that already know their scripthashes or txids. Address-prefix autocomplete is absent.
-
+The listener is not a search-box explorer. It serves clients that already
+know their scripthashes or txids. Address-prefix autocomplete is absent.
 **0.8** electrs HTTP drop-in (mempool.space nginx `/api/`): [`COMPAT.md`](../../COMPAT.md).
 
 ```bash
@@ -32,7 +35,9 @@ The listener is not a search-box explorer. It serves clients that already know t
   --log-level info
 ```
 
-TLS is **not** built into the node. Terminate TLS at nginx, Caddy, HAProxy, etc., and proxy plain TCP to `--electrum-listen` (e.g. `127.0.0.1:50001` behind the proxy, or a public bind if the proxy sits elsewhere and you accept that risk).
+TLS is **not** built into the node. Terminate TLS at nginx, Caddy, HAProxy, etc.,
+and proxy plain TCP to `--electrum-listen` (e.g. `127.0.0.1:50001` behind the
+proxy, or a public bind if the proxy sits elsewhere and you accept that risk).
 
 | Feature | Behavior |
 |---------|----------|
@@ -52,43 +57,51 @@ TLS is **not** built into the node. Terminate TLS at nginx, Caddy, HAProxy, etc.
 {"ts":"…Z","surface":"electrum","peer":"192.168.88.20:51122","method":"blockchain.tweaks.subscribe","params":"[850000,8,false]","wall_ms":2410,"ok":true,"err":null}
 ```
 
-`tail -f` that file. The same line is also emitted at **TRACE** as `api: …` (so `--log-level trace` shows methods in `mainnet.log`; DEBUG stays usable during a wallet/bench query storm).
-
-Params are truncated (~384 bytes) so broadcast hex does not fill the disk.
+`tail -f` that file. The same line is also emitted at **TRACE** as `api: …`
+(so `--log-level trace` shows methods in `mainnet.log`; DEBUG stays usable
+during a wallet/bench query storm). Params are truncated (~384 bytes) so
+broadcast hex does not fill the disk.
 
 Use this to see whether a client is hitting tweaks vs only scripthash history, and which calls take seconds.
+`wall_ms` is the full handler (including JSON). Scripthash history / balance /
+UTXO / Esplora address stats share one waved Class A + spend join on the
+process `RBITCOIN_IO` session. `--log-level trace` emits
+`query: sh_join creates=… outs=… need=… pages_us=… class_a_us=… spends_us=…` when
+that join exceeds 10 ms (`need=` is `cs` / `c` / `-`: create and/or spender
+`txid.body`). That split is not an `ibd: perf` line and is not extra JSONL
+fields. Esplora `/address/{addr}/utxo` status (`block_hash` / `block_time`)
+comes from join height plus unique headers — not a per-coin `tx.head` probe.
+Confirmed `/txs` uses join `tx_fk` (no second `tx.head`). `getblock` verbosity 1
+lists `txid.body`. Esplora `/utxo` applies the same mempool overlay as Electrum
+`listunspent`. `listunspent` loads `txid.body` only for unspent creates.
+`sh_join` with a history `to_height` skips Class A expand for creates at or
+past that exclusive bound. Electrum subscribe tip restatus looks each
+subscribed hash up in the block's script hashes (the outputs it creates and
+spends, kept for the last 8 blocks and shared by every connection); a miss
+loads no posting list. Full status still runs on a hit. Each Electrum
+TCP connection keeps one last-scripthash join (outs + spentness) until tip
+height changes, so Casa `get_balance` → `get_history` → `listunspent` on the
+same socket pays Class A once. Not a process-global cache. Esplora REST keys
+reuse by nginx `$connection` via `X-Rbitcoin-Client` (**unix listen or TCP
+loopback only**; public TCP ignores the header): **last-1 GET** so address-page
+stats∥txs∥utxo and `after_txid` on the same script reuse one slot;
+**last-bulk POST** (16 MiB packed/client) so wallet `POST /addresses/txs` then
+the same POST with `after_txid` reuse. Idle **30s**; **256** clients (evict
+idle-longest). Not an 8-script LRU and not a >5s process whale cache. Extra
+operator RAM is the kernel page cache of Class A `txout` / SH heads. Public
+explorer second-hit of a whale GET is nginx/CDN (`/api/address/` is cacheable).
+`--max-sh-creates N` (`N>0` and more than N creates → Esplora **503** on an unpaged join) is the fuse; default **10000**. **0** is unlimited. A height-ascending page that closes before reading every create, or a newest-first page of a script with no more creates than the page limit, is still served. Any other newest-first page, including the first page of a script above the cap, takes the cap and, above it, Esplora answers **503**. An Electrum `from_height` window takes the same cap and returns that refusal as a JSON-RPC error.
 
-`wall_ms` is the full handler (including JSON). Scripthash history / balance / UTXO / Esplora address stats share one waved Class A + spend join on the process `RBITCOIN_IO` session.
-
-`--log-level trace` emits `query: sh_join creates=… outs=… need=… pages_us=… class_a_us=… spends_us=…` when that join exceeds 10 ms (`need=` is `cs` / `c` / `-`: create and/or spender `txid.body`). That split is not an `ibd: perf` line and is not extra JSONL fields.
-
-Esplora `/address/{addr}/utxo` status (`block_hash` / `block_time`) comes from join height plus unique headers — not a per-coin `tx.head` probe. Confirmed `/txs` uses join `tx_fk` (no second `tx.head`). `getblock` verbosity 1 lists `txid.body`.
-
-Esplora `/utxo` applies the same mempool overlay as Electrum `listunspent`. `listunspent` loads `txid.body` only for unspent creates. `sh_join` with a history `to_height` skips Class A expand for creates at or past that exclusive bound.
-
-Electrum subscribe tip restatus looks each subscribed hash up in the block's script hashes (the outputs it creates and spends, kept for the last 8 blocks and shared by every connection); a miss loads no posting list. Full status still runs on a hit.
-
-Each Electrum TCP connection keeps one last-scripthash join (outs + spentness) until tip height changes, so Casa `get_balance` → `get_history` → `listunspent` on the same socket pays Class A once. Not a process-global cache.
-
-Esplora REST keys reuse by nginx `$connection` via `X-Rbitcoin-Client` (**unix listen or TCP loopback only**; public TCP ignores the header). **last-1 GET** so address-page stats∥txs∥utxo and `after_txid` on the same script reuse one slot. **last-bulk POST** (16 MiB packed/client) so wallet `POST /addresses/txs` then the same POST with `after_txid` reuse. Idle **30s**; **256** clients (evict idle-longest). Not an 8-script LRU and not a >5s process whale cache.
-
-Extra operator RAM is the kernel page cache of Class A `txout` / SH heads. Public explorer second-hit of a whale GET is nginx/CDN (`/api/address/` is cacheable).
-
-`--max-sh-creates N` (`N>0` and more than N creates → Esplora **503** on an unpaged join) is the fuse; default **10000**. **0** is unlimited.
-
-A height-ascending page that closes before reading every create, or a newest-first page of a script with no more creates than the page limit, is still served. Any other newest-first page, including the first page of a script above the cap, takes the cap and, above it, Esplora answers **503**. An Electrum `from_height` window takes the same cap and returns that refusal as a JSON-RPC error.
-
-Re-measure fat keys on the operator host (`rbitcoin-bench --suite casa --passes 1 --warmup 1`).
-
-Do not treat agent-VM times as product numbers.
+Re-measure fat keys on the operator host (`rbitcoin-bench --suite casa
+--passes 1 --warmup 1`). Do not treat agent-VM times as product numbers.
 
 ### App DoS floor (always on)
 
-Shared [`ServeLimits`](../../crates/rbitcoin-electrum/src/server.rs) defaults. Electrum and Esplora both use them.
-
-Excess Electrum connections are rejected at accept. An oversize line and an idle client fail closed.
-
-An Esplora request that finds the in-flight cap full waits. The wait counts against the request timeout (`TimeoutLayer`, status 408). `admit_connection` holds the wait.
+Shared [`ServeLimits`](../../crates/rbitcoin-electrum/src/server.rs) defaults.
+Electrum and Esplora both use them. Excess Electrum connections are rejected
+at accept. An oversize line and an idle client fail closed. An Esplora request
+that finds the in-flight cap full waits. The wait counts against the request
+timeout (`TimeoutLayer`, status 408). `admit_connection` holds the wait.
 
 | Limit | Default | Role |
 |-------|---------|------|
@@ -109,9 +122,9 @@ Edge rate-limits, auth, and TLS cipher policy stay on the proxy. See
 
 ## Client benchmark (Electrum / Esplora)
 
-Optional crate `rbitcoin-bench` talks to **any** Electrum TCP or Esplora HTTP server (rbitcoin, Fulcrum, electrs, ElectrumX, Blockstream electrs, …).
-
-It is **not** in `default-members` and **not** in the musl product package.
+Optional crate `rbitcoin-bench` talks to **any** Electrum TCP or Esplora HTTP
+server (rbitcoin, Fulcrum, electrs, ElectrumX, Blockstream electrs, …). It is
+**not** in `default-members` and **not** in the musl product package.
 
 ```bash
 # embedded corpus matching --suite (no --targets needed)
@@ -144,46 +157,45 @@ cargo run -p rbitcoin-bench --features cli --release -- \
 | `casa` | ~4k unique output scripts from **77 heights spaced genesis→tip** (plus segwit / taproot / Casa-window pins) on a synced rbitcoin store, plus a few known mid-history addresses. Not Casa’s 103k dump from blocks 599900–600100 — that 200-block window makes height-list servers (electrs) look artificially fast because every key hits the same few blocks. |
 | `sparrow` | 3000 keys, same spread-height source (Sparrow’s published run used a ~3000-address wallet). |
 
-`--targets FILE` overrides the embedded list. Same corpus against two servers is the comparison.
+`--targets FILE` overrides the embedded list. Same corpus against two servers is
+the comparison. First pass is usually cache-cold; Casa’s published numbers drop
+that pass. Sequential by default (Casa did not test multi-thread load). `--suite clients`
+is concurrent connections multiplexed on the bench’s current-thread runtime
+(light next to a node on the same host; raise `--clients` to add sessions, not
+threads). TLS is the reverse proxy’s job — point the client at plain
+`127.0.0.1`.
 
-First pass is usually cache-cold; Casa’s published numbers drop that pass. Sequential by default (Casa did not test multi-thread load).
+Progress goes to **stderr** (stdout stays the p50/p95 table): about one line
+per 5% plus at most one extra line every 15s, with elapsed and ETA. Sparrow
+relabels load → refresh (→ txs if `--fetch-txs`).
 
-`--suite clients` is concurrent connections multiplexed on the bench’s current-thread runtime (light next to a node on the same host; raise `--clients` to add sessions, not threads).
-
-TLS is the reverse proxy’s job — point the client at plain `127.0.0.1`.
-
-Progress goes to **stderr** (stdout stays the p50/p95 table): about one line per 5% plus at most one extra line every 15s, with elapsed and ETA.
-
-Sparrow relabels load → refresh (→ txs if `--fetch-txs`).
-
-`--out FILE` (casa/hot) writes one CSV row per key:
-
-- `oldest_tx` / `newest_tx` (confirmed history heights)
-- `oldest_utxo` / `newest_utxo`
-- `txs`, `utxos`
-- then `get_balance_us_1..N`, `get_history_us_1..N`, `listunspent_us_1..N` for the counted warm passes (default N=9; warmup omitted).
-
-Blank height cells mean no confirmed item. Esplora `oldest_tx`/`newest_tx` are from the returned `/txs` page, while `txs` uses `chain_stats.tx_count` when present.
-
-For `--suite clients`, `--out` is one row per connection: `client,n_keys,txs,utxos,wallet_load_us_1..N`.
+`--out FILE` (casa/hot) writes one CSV row per key: `oldest_tx` / `newest_tx`
+(confirmed history heights), `oldest_utxo` / `newest_utxo`, `txs`, `utxos`,
+then `get_balance_us_1..N`, `get_history_us_1..N`, `listunspent_us_1..N` for
+the counted warm passes (default N=9; warmup omitted). Blank height cells mean
+no confirmed item. Esplora `oldest_tx`/`newest_tx` are from the returned
+`/txs` page, while `txs` uses `chain_stats.tx_count` when present. For
+`--suite clients`, `--out` is one row per connection:
+`client,n_keys,txs,utxos,wallet_load_us_1..N`.
 
 ## Esplora REST
 
-Blockstream-**compatible** **plain HTTP** API for **wallet clients** and **mempool/electrs HTTP drop-in** (exact address/scripthash, tx/block by id, broadcast).
+Blockstream-**compatible** **plain HTTP** API for **wallet clients** and
+**mempool/electrs HTTP drop-in** (exact address/scripthash, tx/block by id,
+broadcast). `/internal/*` is **unix listen only** (mempool Node
+`ESPLORA.UNIX_SOCKET_PATH` → `--esplora-listen /path.sock`). nginx `/api/`
+can retire electrs ([`COMPAT.md`](../../COMPAT.md)). Same internet-facing model as Electrum: app DoS
+limits always on; terminate TLS at a reverse proxy.
 
-`/internal/*` is **unix listen only** (mempool Node `ESPLORA.UNIX_SOCKET_PATH` → `--esplora-listen /path.sock`). nginx `/api/` can retire electrs ([`COMPAT.md`](../../COMPAT.md)).
+**`--sh-index` is required for `/address` and `/scripthash` history.** Without
+it those routes are 503 `scripthash index disabled`; the listener still binds.
 
-Same internet-facing model as Electrum: app DoS limits always on; terminate TLS at a reverse proxy.
-
-**`--sh-index` is required for `/address` and `/scripthash` history.** Without it those routes are 503 `scripthash index disabled`; the listener still binds.
-
-RPC `getindexinfo` reports it as `scripthashindex`.
-
-**Still out:** explorer search/`address-prefix`, Liquid, in-binary mempool.space `/api/v1/` catalogue.
-
-Opt-in `GET /block-template` is GBT (`--esplora-block-template`), not a stratum/pool stack.
-
-Compact `/address|scripthash/…/txs/summary` is a mempool.space-shaped dialect (not Blockstream Esplora `API.md`), and so is per-block `/block/:hash/txs/summary`; surface: [`COMPAT.md`](../../COMPAT.md).
+**Still out:** explorer search/`address-prefix`, Liquid, in-binary
+mempool.space `/api/v1/` catalogue. Opt-in `GET /block-template` is GBT
+(`--esplora-block-template`), not a stratum/pool stack. Compact
+`/address|scripthash/…/txs/summary` is a mempool.space-shaped dialect (not
+Blockstream Esplora `API.md`), and so is per-block `/block/:hash/txs/summary`;
+surface: [`COMPAT.md`](../../COMPAT.md).
 
 ```bash
 ./target/release/rbitcoin-node \
@@ -196,14 +208,16 @@ Compact `/address|scripthash/…/txs/summary` is a mempool.space-shaped dialect 
 ```
 
 Conf: `sh_index=1` and `esplora_listen=127.0.0.1:3000`. Default is **disabled**.
+For explorer backends, keep `--max-sh-creates` at **10000** unless the public listener must serve the first newest-first page of an address with more creates than that: such an address needs a cap above its create count, or **0**. A newest-first page of a script with more creates than the page limit takes the cap, at any cursor. The unix `/internal/*` totals and history routes stay available above the cap to the trusted local process.
+An explorer on the unix socket can read one script's totals above the cap with
+`GET /internal/address/:address` or `/internal/scripthash/:hash`, and its
+whole confirmed history with the same paths plus `/history`, without
+raising the cap for Electrum or TCP Esplora ([`storage.md`](storage.md)).
 
-For explorer backends, keep `--max-sh-creates` at **10000** unless the public listener must serve the first newest-first page of an address with more creates than that: such an address needs a cap above its create count, or **0**. A newest-first page of a script with more creates than the page limit takes the cap, at any cursor.
-
-The unix `/internal/*` totals and history routes stay available above the cap to the trusted local process. An explorer on the unix socket can read one script's totals above the cap with `GET /internal/address/:address` or `/internal/scripthash/:hash`, and its whole confirmed history with the same paths plus `/history`, without raising the cap for Electrum or TCP Esplora ([`storage.md`](storage.md)).
-
-TCP Esplora does not keep a mempool of `Arc<Transaction>`. `GET /mempool` loads the fee snapshot (count/vsize/total_fee + histogram).
-
-Unix `/internal` mempool-tx pages lazy-build one published body snapshot (JSON `OnceLock` per live tx after the first page; dirty/singleflight; not FIFO/LRU). RAM: [`docs/ibd-memory.md`](../ibd-memory.md).
+TCP Esplora does not keep a mempool of `Arc<Transaction>`. `GET /mempool` loads
+the fee snapshot (count/vsize/total_fee + histogram). Unix `/internal` mempool-tx
+pages lazy-build one published body snapshot (JSON `OnceLock` per live tx after
+the first page; dirty/singleflight; not FIFO/LRU). RAM: [`docs/ibd-memory.md`](../ibd-memory.md).
 
 | Feature | Behavior |
 |---------|----------|
@@ -216,16 +230,17 @@ Unix `/internal` mempool-tx pages lazy-build one published body snapshot (JSON `
 | Unknown / non-goal | **404** (address-prefix; Liquid; mempool.space `/ws` / `/v1/ws`). `GET /block-template` is 404 unless `--esplora-block-template`. `/internal/*` **unix listen only** (TCP 404): [`COMPAT.md`](../../COMPAT.md) |
 
 **Large responses:** `GET /block/:hash/raw` may be multi‑MB; concurrency/timeout from `ServeLimits` still apply.
-
 **Package broadcast:** body is a JSON array of tx hex (max 25); uses the same libre-relay mempool policy as single `POST /tx`.
 
 ### Mempool removal reasons
 
-`GET /mempool/removed` answers why a transaction left the pool. The body is `{"oldest": n, "removed": [{"seq", "txid", "reason", "by"?}, ...]}`, oldest first.
-
-`reason` is Core's name: `expiry`, `sizelimit`, `reorg`, `block`, `conflict`, or `replaced`; only `replaced` carries `by`, the replacing txid.
-
-Every removal numbered `oldest` or later is listed. The list holds 16,666 rows (one maximal block of the smallest transactions; 2 to 3 MB of JSON when full); past that the oldest row drops.
+`GET /mempool/removed` answers why a transaction left the pool. The body is
+`{"oldest": n, "removed": [{"seq", "txid", "reason", "by"?}, ...]}`, oldest
+first. `reason` is Core's name: `expiry`, `sizelimit`, `reorg`, `block`,
+`conflict`, or `replaced`; only `replaced` carries `by`, the replacing txid.
+Every removal numbered `oldest` or later is listed. The list holds 16,666
+rows (one maximal block of the smallest transactions; 2 to 3 MB of JSON
+when full); past that the oldest row drops.
 
 `seq` is RPC `getrawmempool false true`'s `mempool_sequence`, which advances
 on every add and every removal. A client that diffs listings:
@@ -248,17 +263,17 @@ Fee, size, and time of a live transaction come from the listing or
 
 ### mempool.space
 
-Stock mempool Node + MariaDB + frontend. nginx **`/api/`** → this Esplora (unix); **`/api/v1/`** → their process (`:8999`). Set `MEMPOOL.BACKEND=esplora`.
-
-Point Node `ESPLORA.UNIX_SOCKET_PATH` at `--esplora-listen /run/rbitcoin/esplora.sock` (mode **0660**; dummy `Host: api` is fine) so `/internal/*` is available.
-
-Put the sock in `/run/rbitcoin` (**0750**, rbitcoin user + `nginx` group) — nginx cannot traverse `{datadir}` when that tree is `0700`.
-
-TCP `--esplora-listen host:port` is public REST only (no `/internal`).
-
-Core RPC is TCP plus a Core cookie, which stock mempool supports unpatched; see [mempool.space `CORE_RPC`](#mempoolspace-core_rpc).
-
-Requires `--sh-index`. The default `--max-sh-creates` is 10000; set 0 for an unlimited unpaged join.
+Stock mempool Node + MariaDB + frontend. nginx **`/api/`** → this Esplora
+(unix); **`/api/v1/`** → their process (`:8999`). Set `MEMPOOL.BACKEND=esplora`.
+Point Node `ESPLORA.UNIX_SOCKET_PATH` at `--esplora-listen
+/run/rbitcoin/esplora.sock` (mode **0660**; dummy `Host: api` is fine) so
+`/internal/*` is available. Put the sock in `/run/rbitcoin` (**0750**,
+rbitcoin user + `nginx` group) — nginx cannot traverse `{datadir}` when that
+tree is `0700`. TCP `--esplora-listen host:port` is public REST only (no
+`/internal`). Core RPC is TCP plus a Core cookie, which stock mempool
+supports unpatched; see [mempool.space `CORE_RPC`](#mempoolspace-core_rpc).
+Requires `--sh-index`. The default `--max-sh-creates` is 10000; set 0 for an
+unlimited unpaged join.
 
 ```bash
 sudo mkdir -p /run/rbitcoin
@@ -281,21 +296,24 @@ printf '__cookie__:%s' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" |
   --log-level info
 ```
 
-mempool's Node user needs three memberships: `nginx` to traverse `/run/rbitcoin` (**0750**), the node's group for the **0660** Esplora socket, and `mempool` for the **0640** cookie.
-
-First start must import `pools-v2.json` or every block is **Unknown**: `npm run start --update-pools` (needs GitHub, or point `POOLS_JSON_URL` / `POOLS_JSON_TREE_URL` at a local mirror). `SELECT COUNT(*) FROM pools` is hundreds when that worked.
-
-Predicted blocks wait on Node’s first mempool sync + rust-gbt; they are empty until `/internal/mempool/txs` has filled.
+mempool's Node user needs three memberships: `nginx` to traverse
+`/run/rbitcoin` (**0750**), the node's group for the **0660** Esplora socket,
+and `mempool` for the **0640** cookie. First start
+must import `pools-v2.json` or every block is **Unknown**: `npm run start
+--update-pools` (needs GitHub, or point `POOLS_JSON_URL` /
+`POOLS_JSON_TREE_URL` at a local mirror). `SELECT COUNT(*) FROM pools` is
+hundreds when that worked. Predicted blocks wait on Node’s first mempool
+sync + rust-gbt; they are empty until `/internal/mempool/txs` has filled.
 
 ## Stratum v2 Template Provider
 
-`--sv2-tp-listen ADDR` serves the SV2 Template Distribution Protocol (TDP v2) over Noise NX.
-
-A Job Declarator Client or pool connects, sends `CoinbaseOutputConstraints`, and gets `NewTemplate` / `SetNewPrevHash` on every tip, plus a fresh `NewTemplate` when fees on the same tip rise.
-
-It can request a template's transactions and submit a solved block, which the node validates and connects like any other block.
-
-Default is **off**; there is no plaintext mode.
+`--sv2-tp-listen ADDR` serves the SV2 Template Distribution Protocol (TDP v2)
+over Noise NX. A Job Declarator Client or pool connects, sends
+`CoinbaseOutputConstraints`, and gets `NewTemplate` / `SetNewPrevHash` on
+every tip, plus a fresh `NewTemplate` when fees on the same tip rise. It
+can request a template's transactions and submit a solved block, which the
+node validates and connects like any other block. Default is **off**; there
+is no plaintext mode.
 
 | Flag (conf key) | Default | Meaning |
 |---|---|---|
@@ -309,37 +327,67 @@ Default is **off**; there is no plaintext mode.
 | `--sv2-tp-template-interval SECS` (`sv2_tp_template_interval`) | 5 | Check period: each session checks for that gain every SECS, and a fee push never comes sooner than this after the client's last template. A gain can wait up to one more period than on sv2-tp, which rechecks every second after its interval; `1` matches that. 1 to 86400 |
 | `--sv2-tp-netgroup-sessions N` (`sv2_tp_netgroup_sessions`) | 4 | Sessions one netgroup (IPv4 `/16`, IPv6 `/32`) may hold, 1 to 8. `8` turns the share off, for miners behind one NAT, one LAN, or one tunnel endpoint on loopback. |
 
-`--sv2-tp-listen` needs one of the authority flags. At startup the node logs `sv2 TP on ADDR (authority pubkey KEY)`. KEY is in the SRI `key-utils` base58check form (`9b…`); configure it as the TP authority public key in the client. No templates are sent while the node is in IBD.
+`--sv2-tp-listen` needs one of the authority flags. At startup the node logs
+`sv2 TP on ADDR (authority pubkey KEY)`. KEY is in the SRI `key-utils`
+base58check form (`9b…`); configure it as the TP authority public key in the
+client. No templates are sent while the node is in IBD.
+The template time is `next_block_mintime`: above the tip median, with the
+BIP94 and BIP54 floors applied on every network. On testnet5 `NewTemplate`
+carries the coinbase BIP 54 requires: `coinbase_tx_locktime` is the height
+before the block's and `coinbase_tx_input_sequence` is `0xfffffffe`. Every
+other network sends locktime 0 and a final sequence. On testnet3 and testnet4,
+`SetNewPrevHash` carries nBits for that previous hash and `NewTemplate` has
+no bits field. A solution whose time rolls past the previous block by two
+target spacings needs the minimum-difficulty bits. Those bits are inside
+the header hash, so the session drops the solution before `accept_block`
+(`submit_solution_past_the_min_diff_gap_is_dropped`). Mainnet and signet
+bits depend only on the previous hash.
+At most 8 sessions run at once, and by default at most 4 from one netgroup (IPv4
+`/16`, IPv6 `/32`, also under `--asmap`; `127.0.0.1` and `::1` are two
+netgroups). Over either cap the new connection is closed before the
+handshake, logged at most once a second. By default a fifth client from
+one `/16`, such as miners behind one NAT or one tunnel endpoint, is
+refused the same way an attacker's would be; `--sv2-tp-netgroup-sessions`
+changes the 4, and `8` turns the share off. Accepted sessions use TCP
+keepalive (first probe after 30 s idle, then every 10 s, 3 probes) and, on
+Linux, a 60 s TCP user timeout for unacknowledged data, so a client that
+vanishes without closing its connection frees its slot and share about a
+minute after its last packet. A connection that has not finished the
+Noise handshake and `SetupConnection` and sent its first
+`CoinbaseOutputConstraints` within 10 s is closed; after that a client may
+stay silent indefinitely unless `--sv2-tp-idle-timeout` is set. A client that stops reading is closed
+once a write to it makes no progress for 30 s.
+A changed `CoinbaseOutputConstraints` within 1 s of the last template waits
+out the rest of that second; a client that keeps replacing a queued budget
+(more than 8 times before it is built) is closed. A request for the same
+template's transaction data after the second reply gets
+`RequestTransactionData.Error` with code `stale-template-id`, which every
+SRI JDC release accepts; the session stays open.
+Each session keeps every template on the current tip, up to 64, so a miner
+still on an older job after fee pushes can submit its solution; templates
+on a replaced tip retire after `--sv2-tp-stale-grace`. The templates share
+the mempool's transaction bodies, so each costs little until its
+transactions leave the mempool. A request for a template id no longer kept
+answers `stale-template-id`. Each check after a mempool change builds
+once for that previous-block hash, coinbase budget, and template-update
+counter. Another session with the same key waits and reuses that build. A
+different coinbase budget builds again. An undecodable
+`SubmitSolution` or one
+that misses the template target is logged and dropped. An `ntime`
+outside the sv2 rolling window (a miner clock running ahead) is logged and
+still submitted; block validation applies the consensus time rules.
+A client that sets `SetupConnection` flag bit 0 (`REQUIRES_JOB_VALIDATION`)
+can send `ValidateCustomJob` (proposed TDP messages, sv2-spec#217): the node
+checks a Job Declarator Server's declared job as a block on its tip (no proof
+of work; no script checks beyond what mempool admission already ran), asks for
+the transactions it lacks, and retains a valid job under a template id that
+`SubmitSolution` accepts. Without the flag the messages are ignored. There is
+no operator switch; the flag is per session.
 
-The template time is `next_block_mintime`: above the tip median, with the BIP94 and BIP54 floors applied on every network.
-
-On testnet5 `NewTemplate` carries the coinbase BIP 54 requires: `coinbase_tx_locktime` is the height before the block's and `coinbase_tx_input_sequence` is `0xfffffffe`. Every other network sends locktime 0 and a final sequence.
-
-On testnet3 and testnet4, `SetNewPrevHash` carries nBits for that previous hash and `NewTemplate` has no bits field. A solution whose time rolls past the previous block by two target spacings needs the minimum-difficulty bits. Those bits are inside the header hash, so the session drops the solution before `accept_block` (`submit_solution_past_the_min_diff_gap_is_dropped`).
-
-Mainnet and signet bits depend only on the previous hash.
-
-At most 8 sessions run at once, and by default at most 4 from one netgroup (IPv4 `/16`, IPv6 `/32`, also under `--asmap`; `127.0.0.1` and `::1` are two netgroups).
-
-Over either cap the new connection is closed before the handshake, logged at most once a second. By default a fifth client from one `/16`, such as miners behind one NAT or one tunnel endpoint, is refused the same way an attacker's would be; `--sv2-tp-netgroup-sessions` changes the 4, and `8` turns the share off.
-
-Accepted sessions use TCP keepalive (first probe after 30 s idle, then every 10 s, 3 probes) and, on Linux, a 60 s TCP user timeout for unacknowledged data, so a client that vanishes without closing its connection frees its slot and share about a minute after its last packet.
-
-A connection that has not finished the Noise handshake and `SetupConnection` and sent its first `CoinbaseOutputConstraints` within 10 s is closed; after that a client may stay silent indefinitely unless `--sv2-tp-idle-timeout` is set. A client that stops reading is closed once a write to it makes no progress for 30 s.
-
-A changed `CoinbaseOutputConstraints` within 1 s of the last template waits out the rest of that second; a client that keeps replacing a queued budget (more than 8 times before it is built) is closed.
-
-A request for the same template's transaction data after the second reply gets `RequestTransactionData.Error` with code `stale-template-id`, which every SRI JDC release accepts; the session stays open.
-
-Each session keeps every template on the current tip, up to 64, so a miner still on an older job after fee pushes can submit its solution; templates on a replaced tip retire after `--sv2-tp-stale-grace`. The templates share the mempool's transaction bodies, so each costs little until its transactions leave the mempool. A request for a template id no longer kept answers `stale-template-id`.
-
-Each check after a mempool change builds once for that previous-block hash, coinbase budget, and template-update counter. Another session with the same key waits and reuses that build. A different coinbase budget builds again.
-
-An undecodable `SubmitSolution` or one that misses the template target is logged and dropped. An `ntime` outside the sv2 rolling window (a miner clock running ahead) is logged and still submitted; block validation applies the consensus time rules.
-
-There is no client authentication. Noise NX proves the TP's authority key to the client, not the client to the TP, so anyone who can reach the port can request templates and submit solutions.
-
-Bind to loopback (the NixOS module default) or firewall the port to the JDC host.
+There is no client authentication. Noise NX proves the TP's authority key
+to the client, not the client to the TP, so anyone who can reach the port
+can request templates and submit solutions. Bind to loopback (the NixOS
+module default) or firewall the port to the JDC host.
 
 ```bash
 openssl rand -hex 32 > ./datadir-regtest/sv2-authority.key
@@ -363,19 +411,24 @@ services.rbitcoin.sv2.tp = {
 
 ## Core-class JSON-RPC
 
-Optional HTTP JSON-RPC subset (default **off**). TCP and the unix socket each have a 256-connection cap; the deadlines are in [`docs/rpc.md`](../../docs/rpc.md).
-
-`--rpc` binds `{datadir}/rpc.sock` (mode **0600**, filesystem auth, no HTTP header).
-
-`--rpc-socket PATH` binds that socket at PATH instead, mode **0660**, so a client in rbitcoin's group can connect without traversing the `0700` datadir.
-
-`--rpc-listen` adds TCP on `127.0.0.1:<network port>` when ADDR is omitted (mainnet 8332, testnet 18332, testnet4 48332, testnet5 18352, signet 38332, regtest 18443).
-
-TCP auth is `Authorization: Bearer` from `{datadir}/rpc.token` (0600). Group or world bits refuse startup. Delete that file and start again so the node mints a new token. chmod 0600 keeps the same secret. Plus optional Core cookie HTTP Basic from `--rpc-cookie-file PATH`.
-
-The same listeners serve Core REST when `--rest` is set: `GET /rest/chaininfo.json`, block, headers, tx, mempool, `getutxos`, `deploymentinfo`, and `blockfilter/basic` for heights `--block-filter-index` has sealed. TCP `/rest/` is unauthenticated (Core). `{datadir}/rpc.sock` stays mode 0600 with no HTTP header.
-
-See [`docs/rpc.md`](../../docs/rpc.md) and [`COMPAT.md`](../../COMPAT.md).
+Optional HTTP JSON-RPC subset (default **off**). TCP and the unix socket
+each have a 256-connection cap; the deadlines are in [`docs/rpc.md`](../../docs/rpc.md).
+`--rpc` binds
+`{datadir}/rpc.sock` (mode **0600**, filesystem auth, no HTTP header).
+`--rpc-socket PATH` binds that socket at PATH instead, mode **0660**, so a
+client in rbitcoin's group can connect without traversing the `0700` datadir.
+`--rpc-listen` adds TCP on `127.0.0.1:<network port>` when ADDR is omitted
+(mainnet 8332, testnet 18332, testnet4 48332, testnet5 18352, signet 38332,
+regtest 18443). TCP auth is
+`Authorization: Bearer` from `{datadir}/rpc.token` (0600). Group or world
+bits refuse startup. Delete that file and start again so the node mints a
+new token. chmod 0600 keeps the same secret. Plus optional Core
+cookie HTTP Basic from `--rpc-cookie-file PATH`. The same
+listeners serve Core REST when `--rest` is set: `GET /rest/chaininfo.json`, block, headers, tx,
+mempool, `getutxos`, `deploymentinfo`, and `blockfilter/basic` for heights
+`--block-filter-index` has sealed. TCP `/rest/` is unauthenticated (Core).
+`{datadir}/rpc.sock` stays mode 0600 with no HTTP header. See
+[`docs/rpc.md`](../../docs/rpc.md) and [`COMPAT.md`](../../COMPAT.md).
 
 ```bash
 ./target/release/rbitcoin-node \
@@ -389,9 +442,12 @@ rbitcoin-cli --datadir ./datadir-mainnet getblockcount
 
 ### mempool.space `CORE_RPC`
 
-Stock mempool reaches bitcoind over TCP with HTTP Basic. rbitcoin has no `--rpcuser` / `--rpcpassword`; the only Basic credential it accepts is a Core-format cookie named by `--rpc-cookie-file PATH`, and only on the TCP listener.
-
-The node reads that file and never creates it, so write it before each start (the [mempool.space](#mempoolspace) command above does). Keep it readable only by the rbitcoin and mempool service identities.
+Stock mempool reaches bitcoind over TCP with HTTP Basic. rbitcoin has no
+`--rpcuser` / `--rpcpassword`; the only Basic credential it accepts is a
+Core-format cookie named by `--rpc-cookie-file PATH`, and only on the TCP
+listener. The node reads that file and never creates it, so write it before
+each start (the [mempool.space](#mempoolspace) command above does). Keep it
+readable only by the rbitcoin and mempool service identities.
 
 1. Start the node with `--rpc-listen 127.0.0.1:<network RPC port>`,
    `--rpc-cookie-file /run/rbitcoin/rpc.cookie`, and
@@ -424,25 +480,30 @@ The node reads that file and never creates it, so write it before each start (th
    only after initial catch-up, so during IBD this is connection refused and
    mempool retries. The cookie itself is checked at launch.
 
-The file must be exactly `username:password` with **no trailing newline**, as Core writes it.
+The file must be exactly `username:password` with **no trailing newline**, as
+Core writes it. mempool sends the raw bytes as the credential, so a newline
+would 401 forever while bitcoin-cli (which strips it) still works. rbitcoin
+refuses to start on such a file. Write it with `printf`, not `echo`.
 
-mempool sends the raw bytes as the credential, so a newline would 401 forever while bitcoin-cli (which strips it) still works. rbitcoin refuses to start on such a file.
-
-Write it with `printf`, not `echo`.
-
-**Optional: unix socket instead of TCP.** Stock mempool cannot do this: its unix config (`ESPLORA.UNIX_SOCKET_PATH`) is Esplora only, and Core RPC goes through `backend/src/rpc-api/jsonrpc.ts`, which builds Node `http.request` options from `CORE_RPC.HOST` / `PORT` with no socket support.
-
-A patched mempool adds `CORE_RPC.SOCKET_PATH`, plumbs it through `bitcoin-client.ts` into those request options as `socketPath`, and sets no `auth` when it is used; see the `rbitcoin-compat` branch of [reardencode/mempool](https://github.com/reardencode/mempool/tree/rbitcoin-compat).
-
-Bind `--rpc-socket /run/rbitcoin/rpc.sock` (mode **0660**, filesystem auth, mempool's user in rbitcoin's group); no cookie or `Authorization` header is involved.
+**Optional: unix socket instead of TCP.** Stock mempool cannot do this:
+its unix config (`ESPLORA.UNIX_SOCKET_PATH`) is Esplora only, and Core RPC
+goes through `backend/src/rpc-api/jsonrpc.ts`, which builds Node
+`http.request` options from `CORE_RPC.HOST` / `PORT` with no socket support.
+A patched mempool adds `CORE_RPC.SOCKET_PATH`, plumbs it through
+`bitcoin-client.ts` into those request options as `socketPath`, and sets no
+`auth` when it is used; see the `rbitcoin-compat` branch of
+[reardencode/mempool](https://github.com/reardencode/mempool/tree/rbitcoin-compat).
+Bind `--rpc-socket /run/rbitcoin/rpc.sock`
+(mode **0660**, filesystem auth, mempool's user in rbitcoin's group); no
+cookie or `Authorization` header is involved.
 
 ### Reverse proxy (TLS)
 
 Terminate TLS at the proxy.
-
-`/api/v1/` is mempool's Node (MariaDB catalogue), including its WebSocket **`/api/v1/ws`**. `/api/` is rbitcoin Esplora (electrs HTTP, no WebSocket).
-
-Register `/api/v1/` **first**. Deny `/api/internal/` at nginx even when Esplora is a unix sock.
+`/api/v1/` is mempool's Node (MariaDB catalogue), including its WebSocket
+**`/api/v1/ws`**. `/api/` is rbitcoin Esplora (electrs HTTP, no WebSocket).
+Register `/api/v1/` **first**. Deny
+`/api/internal/` at nginx even when Esplora is a unix sock.
 
 **Slash rules (these 404/502 if wrong):**
 
@@ -455,9 +516,10 @@ Register `/api/v1/` **first**. Deny `/api/internal/` at nginx even when Esplora 
   `/api/…` on the request → Esplora **404**. Direct
   `curl --unix-socket … http://api/blocks/tip/height` can still be 200.
 
-Local mempool.space (NixOS; browse `http://127.0.0.1:8080`). `virtualHosts."localhost"` so `Host: localhost` matches.
-
-Frontend `proxyPass` uses `localhost:4200` (not `127.0.0.1`) when `ng serve` bound `::1` only. Unix `proxy_pass` stays in `extraConfig` so NixOS does not rewrite the sock URL.
+Local mempool.space (NixOS; browse `http://127.0.0.1:8080`). `virtualHosts."localhost"`
+so `Host: localhost` matches. Frontend `proxyPass` uses `localhost:4200` (not
+`127.0.0.1`) when `ng serve` bound `::1` only. Unix `proxy_pass` stays in
+`extraConfig` so NixOS does not rewrite the sock URL.
 
 ```nix
 services.nginx = {
@@ -529,8 +591,10 @@ Probe (200 + a height, `X-Powered-By: rbitcoin-esplora/…`):
 curl -sS -D- http://127.0.0.1:8080/api/blocks/tip/height | head
 ```
 
-Caddy: `reverse_proxy` to the same listen.
-
-`X-Rbitcoin-Client $connection` is how last-1 GET and last-bulk POST joins stick to one nginx connection; omit it on a public TCP expose. HTTP/1.1 browsers open several `$connection` ids (each GET can miss last-1); terminate **HTTP/2** on this location so one tab maps to one connection.
-
-Every Esplora REST response includes `X-Powered-By: rbitcoin-esplora/<version>-<hex>` (mempool failover regex).
+Caddy: `reverse_proxy` to the same
+listen. `X-Rbitcoin-Client $connection` is how last-1 GET and last-bulk POST
+joins stick to one nginx connection; omit it on a public TCP expose. HTTP/1.1
+browsers open several `$connection` ids (each GET can miss last-1); terminate
+**HTTP/2** on this location so one tab maps to one connection. Every Esplora
+REST response includes
+`X-Powered-By: rbitcoin-esplora/<version>-<hex>` (mempool failover regex).
