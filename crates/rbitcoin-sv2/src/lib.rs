@@ -19,6 +19,7 @@ use rbitcoin_net::{ChainHub, RequestMeter};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -151,6 +152,13 @@ pub struct Sv2TpConfig {
     /// (default [`MAX_SESSIONS_PER_NETGROUP`]). [`MAX_SESSIONS`] turns the
     /// share off, for miners behind one NAT, LAN or loopback tunnel.
     pub netgroup_sessions: usize,
+    /// Proposal validations that may run at once across every session, from
+    /// 1 to [`Semaphore::MAX_PERMITS`]. CPU and thread trade (CONTRIBUTING 9):
+    /// each is one full proposal check on a blocking thread, so this reserves
+    /// that many blocking threads from proposals; it does not stop other users
+    /// of the pool. Internal sizing, not an operator flag: the node passes a
+    /// quarter of its blocking pool.
+    pub validation_permits: usize,
 }
 
 /// Template work across this listener's sessions, for `tip: perf` and
@@ -162,6 +170,29 @@ pub struct Sv2TpStats {
     pub fee_checks: RequestMeter,
     /// Template builds (constraints, tip, fee check), wall time each.
     pub builds: RequestMeter,
+    /// Proposal validations running on blocking threads now. Each holds a
+    /// listener permit, so it never exceeds `validation_permits`.
+    validations_running: AtomicU64,
+}
+
+impl Sv2TpStats {
+    /// Proposal validations running on blocking threads now.
+    pub fn validations_running(&self) -> u64 {
+        self.validations_running.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn enter_validation(self: &Arc<Self>) -> RunningValidation {
+        self.validations_running.fetch_add(1, Ordering::Relaxed);
+        RunningValidation(Arc::clone(self))
+    }
+}
+
+pub(crate) struct RunningValidation(Arc<Sv2TpStats>);
+
+impl Drop for RunningValidation {
+    fn drop(&mut self) {
+        self.0.validations_running.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub struct Sv2TpHandle {
@@ -252,6 +283,15 @@ pub async fn run_sv2_tp(config: Sv2TpConfig) -> io::Result<Sv2TpHandle> {
             ),
         ));
     }
+    if !(1..=Semaphore::MAX_PERMITS).contains(&config.validation_permits) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "sv2 validation_permits: want 1 to {}",
+                Semaphore::MAX_PERMITS
+            ),
+        ));
+    }
     let keypair =
         Keypair::from_seckey_slice(&Secp256k1::new(), &config.authority_secret).map_err(|e| {
             io::Error::new(
@@ -280,6 +320,7 @@ pub async fn run_sv2_tp(config: Sv2TpConfig) -> io::Result<Sv2TpHandle> {
     let slots = Arc::new(Semaphore::new(MAX_SESSIONS));
     let groups = Arc::new(Mutex::new(HashMap::new()));
     let flight = Arc::new(template::TemplateFlight::new());
+    let permits = Arc::new(Semaphore::new(config.validation_permits));
     let sessions: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
     let sessions_c = sessions.clone();
     let stats_c = Arc::clone(&stats);
@@ -334,6 +375,7 @@ pub async fn run_sv2_tp(config: Sv2TpConfig) -> io::Result<Sv2TpHandle> {
             let chain = Arc::clone(&chain);
             let stats = Arc::clone(&stats_c);
             let flight = Arc::clone(&flight);
+            let permits = Arc::clone(&permits);
             let h = tokio::spawn(async move {
                 let _slot = (slot, group);
                 let how = session::serve(
@@ -349,6 +391,7 @@ pub async fn run_sv2_tp(config: Sv2TpConfig) -> io::Result<Sv2TpHandle> {
                     constraints_cooldown,
                     stats,
                     flight,
+                    permits,
                 )
                 .await;
                 log_disconnect(peer, &how);

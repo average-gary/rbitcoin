@@ -29,6 +29,7 @@ pub(crate) fn test_tp_config(chain: Arc<ChainHub>, authority_secret: [u8; 32]) -
         template_interval: TEMPLATE_INTERVAL,
         constraints_cooldown: CONSTRAINTS_COOLDOWN_TEST,
         netgroup_sessions: rbitcoin_sv2::MAX_SESSIONS_PER_NETGROUP,
+        validation_permits: 4,
     }
 }
 
