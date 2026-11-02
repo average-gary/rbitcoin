@@ -473,8 +473,10 @@ SV2: --sv2-tp-listen ADDR serves the Stratum v2 Template Distribution Protocol (
   (the same hex in a file). The x-only pubkey is logged.\n\
   --sv2-tp-cert-validity SECS per-connection certificate lifetime, at most 4294967295 (default 3600).\n\
   --sv2-tp-stale-grace SECS keeps a replaced tip's templates answering for SECS, at most 86400 (default 10).\n\
-  --sv2-tp-idle-timeout SECS drops a client that sends no frame for SECS after its first CoinbaseOutputConstraints,\n\
-    at most 86400 (default 0: never; SRI pools and JDCs stay silent between shares).\n\
+  --sv2-tp-idle-timeout SECS drops a client that sends no frame for SECS after its first CoinbaseOutputConstraints\n\
+    (a REQUIRES_JOB_VALIDATION session: after SetupConnection.Success), at most 86400 (default 0: never;\n\
+    SRI pools and JDCs stay silent between shares). Under 30 it also closes a job-validation client\n\
+    that is quiet while the node holds a proposal for its ProvideMissingTransactions.Success.\n\
   --sv2-tp-fee-delta SATS pushes a same-tip template once its fees gain SATS over the last one sent (default 1000).\n\
   --sv2-tp-template-interval SECS checks for that gain every SECS, 1 to 86400 (default 5).\n\
   --sv2-tp-netgroup-sessions N is how many of the 8 sessions one netgroup (IPv4 /16, IPv6 /32) may hold, 1 to 8 (default 4;\n\
