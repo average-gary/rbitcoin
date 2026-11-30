@@ -12,7 +12,6 @@ use rbitcoin_consensus::{
     bip34_height_script, block_subsidy, mine_empty_regtest, mine_regtest_paying,
     witness_commitment_script, ChainParams,
 };
-use rbitcoin_net::{Removal, RemovalReason};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::{confirm_scripts_phase, expected_next_bits, median_time_past};
 use rbitcoin_store::merkle_root_from_txids;
@@ -41,7 +40,6 @@ use template_distribution_sv2::{
 const MAX_BLOCK_WEIGHT: u64 = 4_000_000;
 const OP_TRUE: u8 = 0x51;
 const OP_CHECKSIG: u8 = 0xac;
-const BLOCK: Removal = Removal::Committed(RemovalReason::Block);
 
 fn mock_live_tip(tc: &TestChain) {
     let tip_time = tc.chain.tip_header().expect("tip").time;
@@ -593,7 +591,7 @@ async fn repeated_transaction_data_requests_get_an_error_and_keep_the_session() 
         mut c,
         template_id,
         ..
-    } = first_template(&tc).await;
+    } = first_template(&tc, 0).await;
     for _ in 0..rbitcoin_sv2::session::MAX_TX_DATA_REPLIES {
         c.request_transaction_data(template_id).await.unwrap();
         let f = recv_in_time(&mut c).await;
@@ -1700,7 +1698,7 @@ async fn propose_template_prices_and_retains_the_declared_job() {
             references_before + 1 + n as usize
         );
     }
-    assert_eq!(tc.mempool.remove_for_block(&[a.compute_txid()], BLOCK), 1);
+    assert_eq!(tc.mempool.remove_for_block(&[a.compute_txid()]), 1);
     expect_retained(&mut c, last + 4, &[&a, &b]).await;
 
     tp.shutdown().await;
@@ -1767,10 +1765,7 @@ async fn overweight_proposal_is_rejected_even_if_another_body_disappears() {
     let job = Job::declare(&tc, 81, &coinbase, &[&known, &oversized]);
     job.send(&mut c).await;
     expect_missing(&mut c, 81, &[1]).await;
-    assert_eq!(
-        tc.mempool.remove_for_block(&[known.compute_txid()], BLOCK),
-        1
-    );
+    assert_eq!(tc.mempool.remove_for_block(&[known.compute_txid()]), 1);
     provide(&mut c, 81, &[serialize(&oversized)]).await;
     expect_job_error(&mut c, 81, "bad-blk-length").await;
 
@@ -2879,10 +2874,7 @@ async fn validation_progress() {
     );
     hold.release();
     expect_job_success(&mut c, &tc, 2, template_id + 2, fees).await;
-    assert_eq!(
-        tc.mempool.remove_for_block(&[known.compute_txid()], BLOCK),
-        1
-    );
+    assert_eq!(tc.mempool.remove_for_block(&[known.compute_txid()]), 1);
 
     while header.validate_pow(header.target()).is_err() {
         header.nonce += 1;
