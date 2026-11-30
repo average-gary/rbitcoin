@@ -1,7 +1,9 @@
 rbitcoin_store::skip_flushes_before_main!();
 
 mod flight_tests;
+mod job_tests;
 mod listener_tests;
+mod messages_tests;
 mod session;
 mod template_tests;
 mod test_chain;

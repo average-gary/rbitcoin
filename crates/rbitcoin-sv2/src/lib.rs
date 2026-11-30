@@ -3,7 +3,8 @@
 //! Noise_NX over TCP is the only transport. Plan and constraints:
 //! `docs/sv2-template-provider.md`.
 
-mod job;
+#[doc(hidden)]
+pub mod job;
 #[doc(hidden)]
 pub mod messages;
 #[doc(hidden)]
