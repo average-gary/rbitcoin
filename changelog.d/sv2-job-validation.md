@@ -13,7 +13,8 @@ Added
   answers that tip,
   the fee total of the declared transactions, and a template id that
   `SubmitSolution` accepts like one of the node's own templates; the job is
-  retained like one too (same ring, same stale grace). A repeated request id or wtxid is refused as the frame
+  retained like one too (same ring, same stale grace, and the same limit of
+  two `RequestTransactionData` replies per id, then `stale-template-id`). A repeated request id or wtxid is refused as the frame
   arrives, and a provide that is short or carries a transaction nobody asked
   for is refused before any of it is decoded or copied. Every non-coinbase
   transaction of the job is script-checked, the supplied ones too.
