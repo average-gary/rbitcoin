@@ -119,7 +119,10 @@ fn regtest_test_bip94_refuses_a_timewarped_period_start() {
         let out = hub.check_block_proposal(&warped);
         let _ = std::fs::remove_dir_all(&dir);
         if bip94 {
-            assert_eq!(out.unwrap_err(), "time-timewarp-attack");
+            assert_eq!(
+                out.unwrap_err(),
+                rbitcoin_net::ProposalError::Reject("time-timewarp-attack".into())
+            );
         } else {
             assert!(out.is_ok(), "BIP94 is off without --test: {out:?}");
         }
