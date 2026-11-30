@@ -3051,7 +3051,9 @@ impl TemplateMutexHold {
 
 /// The largest `validations_running` a test thread saw while it sampled.
 /// The gauge holds for as long as a validation is stuck, so a validation
-/// that started when it should have waited stays visible to the sampler.
+/// that started when it should have waited stays visible to the sampler. It
+/// sleeps between samples: a thread that yields in a loop can go unscheduled
+/// for the whole stuck phase on a loaded runner and report a peak of 0.
 struct PeakRunning {
     stop: Arc<std::sync::atomic::AtomicBool>,
     peak: Arc<std::sync::atomic::AtomicU64>,
@@ -3068,7 +3070,7 @@ impl PeakRunning {
             move || {
                 while !stop.load(Ordering::Relaxed) {
                     peak.fetch_max(stats.validations_running(), Ordering::Relaxed);
-                    std::thread::yield_now();
+                    std::thread::sleep(Duration::from_micros(200));
                 }
             }
         });
