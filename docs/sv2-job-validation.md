@@ -281,7 +281,9 @@ many JDCs over one connection, so no single job is "the latest"; a
 `SubmitSolution` for an id the server no longer retains is dropped (Section
 7.8 has no reply) and `RequestTransactionData` for it answers
 `stale-template-id` or `template-id-not-found`. See Section 7.1 for what the
-JDS does with that.
+JDS does with that. A server MAY also answer `stale-template-id` for an id
+whose transactions it has already sent a bounded number of times (this server:
+twice per id, per connection, as for its own templates).
 
 ### 4.5 `ProposeTemplate.Error` (Server -> Client)
 

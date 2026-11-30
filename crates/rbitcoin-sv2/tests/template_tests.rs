@@ -2016,6 +2016,64 @@ async fn propose_template_asks_for_and_accepts_missing_transactions() {
     tp.shutdown().await;
 }
 
+/// A validated job's id is answered like a pushed template's: its data goes
+/// out `MAX_TX_DATA_REPLIES` times, then each request is `stale-template-id`.
+/// A job with a supplied body counts the same as a pooled one, and neither
+/// count touches another id's.
+async fn expect_data_then_stale(c: &mut TpClient, template_id: u64, txs: &[&Transaction]) {
+    for _ in 0..rbitcoin_sv2::session::MAX_TX_DATA_REPLIES {
+        expect_retained(c, template_id, txs).await;
+    }
+    for _ in 0..2 {
+        c.request_transaction_data(template_id).await.unwrap();
+        let mut f = recv_in_time(c).await;
+        assert_eq!(f.msg_type, MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR);
+        let e: RequestTransactionDataError = binary_sv2::from_bytes(&mut f.payload).unwrap();
+        assert_eq!(e.template_id, template_id);
+        assert_eq!(e.error_code.as_utf8_or_hex(), "stale-template-id");
+    }
+}
+
+/// The reply limit has one owner, the session's per-template count, and a
+/// proposed job is in that table, so it gets no second budget: after the
+/// limit the id is stale, the session stays open and still validates jobs,
+/// and the pushed template keeps its own count.
+#[tokio::test(flavor = "multi_thread")]
+async fn proposed_job_transaction_data_is_capped_per_id_like_a_template() {
+    let tc = shared_regtest(2);
+    mock_live_tip(&tc);
+    let cheap = ScriptBuf::from_bytes(vec![OP_TRUE]);
+    let a = spend(tc.coinbases[0], 3_000, cheap.clone());
+    let b = spend(tc.coinbases[1], 2_000, cheap);
+    tc.mempool.admit(&a).expect("mempool accept");
+    let (tp, mut c) = connect_tp(&tc, REQUIRES_JOB_VALIDATION).await;
+    c.coinbase_output_constraints(0, 0).await.unwrap();
+    let last = expect_template(&mut c, &tc, &[&a], true).await;
+    let height = tc.chain.query.tip_height().unwrap().0 + 1;
+    let subsidy = block_subsidy(height, &tc.chain.params) as u64;
+
+    let pooled = job_coinbase(height, subsidy + 3_000, &[&a]);
+    Job::declare(&tc, 1, &pooled, &[&a]).send(&mut c).await;
+    expect_job_success(&mut c, &tc, 1, last + 1, 3_000).await;
+    expect_data_then_stale(&mut c, last + 1, &[&a]).await;
+
+    let supplied = job_coinbase(height, subsidy + 5_000, &[&a, &b]);
+    Job::declare(&tc, 2, &supplied, &[&a, &b])
+        .send(&mut c)
+        .await;
+    expect_missing(&mut c, 2, &[1]).await;
+    provide(&mut c, 2, &[serialize(&b)]).await;
+    expect_job_success(&mut c, &tc, 2, last + 2, 5_000).await;
+    expect_data_then_stale(&mut c, last + 2, &[&a, &b]).await;
+
+    expect_retained(&mut c, last, &[&a]).await;
+    Job::declare(&tc, 3, &pooled, &[&a]).send(&mut c).await;
+    expect_job_success(&mut c, &tc, 3, last + 3, 3_000).await;
+    expect_retained(&mut c, last + 3, &[&a]).await;
+
+    tp.shutdown().await;
+}
+
 /// A hold's deadline is checked when its `.Success` is consumed, not only by
 /// the cleanup timer. A zero `provide_timeout` makes every hold expired the
 /// moment it exists. To have the late provide and that hold's timer ready in
@@ -2719,21 +2777,21 @@ fn advance_tip(tc: &TestChain) {
     tc.chain.confirm_write(scripted.batch).expect("write");
 }
 
-/// Asks for `template_id` until the session answers stale-template-id: the
-/// retirement is a timer in the session, so the moment it fires is not
-/// observable any other way.
-async fn expect_retired(c: &mut TpClient, template_id: u64) {
-    for _ in 0..100 {
-        c.request_transaction_data(template_id).await.unwrap();
-        let mut f = recv_in_time(c).await;
-        if f.msg_type == MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR {
-            let e: RequestTransactionDataError = binary_sv2::from_bytes(&mut f.payload).unwrap();
-            assert_eq!(e.error_code.as_utf8_or_hex(), "stale-template-id");
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("job {template_id} was still retained five seconds after its tip was replaced");
+/// Waits out `grace` and asks for `template_id` once: the session answers
+/// stale-template-id. A session answers one id's `RequestTransactionData` at
+/// most `MAX_TX_DATA_REPLIES` times and then says stale too, so this is only
+/// the retirement's answer while the job has had fewer replies than that.
+/// Asking until stale would pass on the cap with the job still retained.
+async fn expect_retired(c: &mut TpClient, template_id: u64, grace: Duration) {
+    tokio::time::sleep(grace * 3).await;
+    c.request_transaction_data(template_id).await.unwrap();
+    let mut f = recv_in_time(c).await;
+    assert_eq!(
+        f.msg_type, MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR,
+        "job {template_id} was still retained after its tip was replaced"
+    );
+    let e: RequestTransactionDataError = binary_sv2::from_bytes(&mut f.payload).unwrap();
+    assert_eq!(e.error_code.as_utf8_or_hex(), "stale-template-id");
 }
 
 /// A session that never sends `CoinbaseOutputConstraints` pushes no
@@ -2761,7 +2819,7 @@ async fn validation_only_session_retires_jobs_on_a_tip_change() {
     let on_a = Declared::validate(&tc, &mut c, 1, 1).await;
     expect_retained(&mut c, on_a.template_id, &[]).await;
     advance_tip(&tc);
-    expect_retired(&mut c, on_a.template_id).await;
+    expect_retired(&mut c, on_a.template_id, grace).await;
 
     let on_b = Declared::validate(&tc, &mut c, 2, 2).await;
     tokio::time::sleep(grace * 3).await;

@@ -246,7 +246,12 @@ stratum-mining/sv2-tp PR #137. Ships no flag: a session opts in with
   `MAX_RETAINED` ring (oldest first) and the same stale grace after a tip
   change. A JDS multiplexes many JDCs over one connection, so "the latest
   validated job" is not a unit worth pinning; the 64-slot same-tip ring from
-  C1 is the guarantee, and the draft (§4.3) now says so.
+  C1 is the guarantee, and the draft (§4.3) now says so. A job's
+  `RequestTransactionData` replies fall under the session's one per-id limit,
+  `MAX_TX_DATA_REPLIES` (two, then `stale-template-id`, session open): the
+  count lives on the retained entry, so a job with supplied bodies counts like
+  a pooled one and no second bound exists. The admission bound (D12) ends when a
+  proposal is answered and does not count replies.
 - **Red:** `job_validation_messages_round_trip` and `expect_job_success`
   with `fees`; Red was `E0560` on the struct literal.
 - **Green:** the field, `Verdict::Valid { fees, job }` and the reply
@@ -423,9 +428,12 @@ stratum-mining/sv2-tp PR #137. Ships no flag: a session opts in with
   decode) from filling it. Template builds, the `nBits` read ahead of a
   `SubmitSolution`, and its connect run on `rbtc-off-pool` and `tip-accept`,
   so a full pool does not hold a found block. A validation takes no
-  `--store-read-budget` permit: that budget bounds the API surfaces' disk
-  reads and holds its permit for the whole call, while a proposal check
-  interleaves its reads with script verify. `Sv2TpStats::validations_running` counts closures between
+  `--store-read-budget` permit. That budget (`ApiReadBudget`) is split across
+  the API surfaces (RPC, REST, Esplora, Electrum), and a call takes a permit only
+  inside the task-local scope one of their servers arms. The TP listener is not
+  one of them and arms none, so the mempool and chain reads a validation makes
+  take no permit, as a template build takes none. A proposal check also
+  interleaves its reads with script verify, which a held permit would idle. `Sv2TpStats::validations_running` counts closures between
   permit and return; it is exported as `/metrics`
   `rbitcoin_sv2_validations_running` and `tip: perf` JSON `sv2_validating`.
 - **Red:** `propose_template_validations_are_bounded_across_sessions` on a
