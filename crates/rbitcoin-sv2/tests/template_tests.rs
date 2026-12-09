@@ -1558,7 +1558,7 @@ impl Job {
         let split = SCRIPT_SIG_AT + coinbase.input[0].script_sig.len() - EXTRANONCE_LEN;
         Job {
             request_id,
-            version: tc.chain.gbt_block_version(None) as u32,
+            version: tc.chain.gbt_block_version(&[]) as u32,
             coinbase_prefix: raw[..split].to_vec(),
             coinbase_suffix: raw[split + EXTRANONCE_LEN..].to_vec(),
             wtxids: declared
