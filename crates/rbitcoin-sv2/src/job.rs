@@ -117,6 +117,15 @@ impl Proposal {
     }
 }
 
+/// The pool's own body, shared with a retained job. The wtxid is resolved
+/// under one mempool read; the `Arc` keeps the body alive after eviction.
+/// Blocking region only, like the proposal check it feeds.
+fn pooled_tx(mempool: &rbitcoin_net::MempoolHub, wtxid: &Wtxid) -> Option<Arc<Transaction>> {
+    let g = mempool.lock_read();
+    let txid = g.graph.txid_for_wtxid(wtxid)?;
+    g.get_tx_arc(&txid)
+}
+
 /// Reads the store and the mempool: blocking region only. A tip that cannot
 /// be read is [`UNAVAILABLE`], as a stale one is: a reorg pops the tip block
 /// by block (`Session::check_fees`), and the JDS asks again. Only a worker
@@ -165,7 +174,7 @@ pub(crate) fn validate(chain: &ChainHub, p: &Proposal, supplied: &Supplied) -> V
             },
             None => chain
                 .mempool()
-                .and_then(|mp| mp.get_tx_by_wtxid(&Wtxid::from_byte_array(*w))),
+                .and_then(|mp| pooled_tx(mp, &Wtxid::from_byte_array(*w))),
         };
         match tx {
             Some(tx) => {

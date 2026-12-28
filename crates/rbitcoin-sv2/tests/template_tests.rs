@@ -1788,7 +1788,16 @@ async fn propose_template_prices_and_retains_the_declared_job() {
     let (tp, mut c) = connect_tp(&tc, REQUIRES_JOB_VALIDATION).await;
     c.coinbase_output_constraints(0, 0).await.unwrap();
     let last = expect_template(&mut c, &tc, &[&a, &b], true).await;
-    let pooled = tc.mempool.get_tx_by_wtxid(&a.compute_wtxid()).unwrap();
+    let pooled = rbitcoin_net::off_pool({
+        let mp = Arc::clone(&tc.mempool);
+        let wtxid = a.compute_wtxid();
+        move || {
+            let g = mp.lock_read();
+            let txid = g.graph.txid_for_wtxid(&wtxid).unwrap();
+            g.get_tx_arc(&txid).unwrap()
+        }
+    })
+    .await;
     let references_before = Arc::strong_count(&pooled);
 
     let height = tc.chain.query.tip_height().unwrap().0 + 1;
