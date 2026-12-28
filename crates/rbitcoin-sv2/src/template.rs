@@ -4,7 +4,7 @@
 use binary_sv2::{Seq0255, B0255, B064K, U256};
 use bitcoin::consensus::encode::serialize;
 use bitcoin::hashes::Hash;
-use bitcoin::{Amount, ScriptBuf, Target, Transaction, TxOut};
+use bitcoin::{Amount, CompactTarget, ScriptBuf, Target, Transaction, TxOut};
 use rbitcoin_consensus::block::template_coinbase_timelock;
 use rbitcoin_consensus::{
     bip34_height_script, block_subsidy, time_too_new, witness_commitment_script, MAX_BLOCK_WEIGHT,
@@ -29,6 +29,7 @@ pub const COINBASE_BASE_WU: u64 = 1168;
 #[doc(hidden)]
 pub const MIN_COINBASE_RESERVE_WU: u64 = 2000;
 
+/// A `NewTemplate`: the coinbase split the client completes, over a [`Job`].
 #[derive(Clone)]
 pub struct Template {
     pub version: u32,
@@ -40,15 +41,41 @@ pub struct Template {
     pub value_remaining: u64,
     /// The witness commitment output, serialized with no count prefix.
     pub coinbase_outputs: Vec<u8>,
+    /// `SetNewPrevHash.n_bits` and `target` (`n_bits` expanded,
+    /// little-endian, no weak-block target) for this template's prev hash.
+    pub n_bits: u32,
+    pub target: [u8; 32],
+    pub job: Job,
+}
+
+/// What a session retains under a template id, for a built template or a
+/// validated custom job: the header fields a `SubmitSolution` is assembled
+/// with and the txs `RequestTransactionData` returns.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct Job {
     pub merkle_path: Vec<[u8; 32]>,
     pub prev_hash: [u8; 32],
     pub header_timestamp: u32,
-    pub n_bits: u32,
-    /// `n_bits` expanded, little-endian (no weak-block target).
-    pub target: [u8; 32],
+    pub bits: Bits,
     /// Non-coinbase txs in block order: the mempool's own bodies, kept alive
     /// past eviction.
     pub txs: Vec<Arc<Transaction>>,
+}
+
+/// Where a `SubmitSolution` gets the `nBits` of the header it assembles. The
+/// bits are inside the hash, so a header built with other bits than the
+/// miner hashed misses its target or is a different block.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bits {
+    /// A pushed template: the bits `SetNewPrevHash` sent for its prev hash,
+    /// which the client hashed.
+    Sent(u32),
+    /// A validated custom job: the JDC hashed what its own TP sent, which
+    /// this session never saw. Consensus fixes the bits of a child of the
+    /// job's parent at the solution's time, so that is what is hashed.
+    Consensus,
 }
 
 impl Template {
@@ -70,26 +97,71 @@ impl Template {
             coinbase_tx_outputs_count: 1,
             coinbase_tx_outputs: B064K::try_from(&self.coinbase_outputs[..])?,
             coinbase_tx_locktime: self.coinbase_locktime,
-            merkle_path: Seq0255::new(self.merkle_path.iter().map(U256::from).collect())?,
+            merkle_path: Seq0255::new(self.job.merkle_path.iter().map(U256::from).collect())?,
         })
     }
 
     pub fn to_prev_hash(&self, template_id: u64) -> SetNewPrevHash<'_> {
         SetNewPrevHash {
             template_id,
-            prev_hash: U256::from(&self.prev_hash),
-            ntime_start: self.header_timestamp,
+            prev_hash: U256::from(&self.job.prev_hash),
+            ntime_start: self.job.header_timestamp,
             n_bits: self.n_bits,
             target: U256::from(&self.target),
         }
     }
 }
 
-/// Template on the stripped tip for one client's coinbase constraints. The
-/// client's sigops replace the default reserve (Core `BlockAssembler`).
-/// `Ok(None)` when that tip has not been recorded, or is no longer the
-/// header at its height. Takes the mempool lock and reads the store:
+/// Header fields the tip fixes for the next block. Reads the store:
 /// blocking region only.
+#[derive(Clone, Copy)]
+pub(crate) struct NextHeader {
+    pub prev_hash: [u8; 32],
+    /// MTP + 1, or the node clock when later.
+    pub time: u32,
+    pub bits: CompactTarget,
+}
+
+impl NextHeader {
+    pub fn job(&self, merkle_path: Vec<[u8; 32]>, txs: Vec<Arc<Transaction>>, bits: Bits) -> Job {
+        Job {
+            merkle_path,
+            prev_hash: self.prev_hash,
+            header_timestamp: self.time,
+            bits,
+            txs,
+        }
+    }
+}
+
+pub(crate) fn next_header(chain: &ChainHub) -> io::Result<NextHeader> {
+    let tip = chain
+        .query
+        .tip_height()
+        .ok_or_else(|| io::Error::other("sv2: no tip"))?;
+    next_header_at(chain, tip)
+}
+
+fn next_header_at(chain: &ChainHub, tip: Height) -> io::Result<NextHeader> {
+    let header = chain
+        .query
+        .wire_header_at_height(tip)
+        .map_err(|e| io::Error::other(format!("sv2: tip header: {e}")))?;
+    let height = tip.0 + 1;
+    let time = next_block_mintime(&chain.query, &chain.params, tip)
+        .map_err(|e| io::Error::other(format!("sv2: tip mintime: {e}")))?
+        .max(chain.clock.now_secs() as u32);
+    let bits = expected_next_bits(&chain.query, &chain.params, Height(height), time)
+        .map_err(|e| io::Error::other(format!("sv2: next bits: {e}")))?;
+    Ok(NextHeader {
+        prev_hash: header.block_hash().to_byte_array(),
+        time,
+        bits,
+    })
+}
+
+/// Template on the stripped tip for one client's coinbase constraints.
+/// Returns `None` if that tip is missing or no longer at its height.
 #[doc(hidden)]
 pub fn build(
     chain: &ChainHub,
@@ -150,6 +222,13 @@ pub(crate) fn stamp_for(chain: &ChainHub, prev: [u8; 32]) -> io::Result<Option<T
     }))
 }
 
+/// Timestamp and `nBits` frozen into a [`TemplateKey`] before the build.
+#[derive(Clone, Copy)]
+pub(crate) struct TemplateStamp {
+    pub header_timestamp: u32,
+    pub n_bits: u32,
+}
+
 /// [`build`] with a timestamp and `nBits` already chosen. The flight key
 /// carries those values, so a cached template matches the key that built it.
 pub(crate) fn build_stamped(
@@ -178,8 +257,6 @@ pub(crate) fn build_stamped(
         .query
         .deployment_states(&chain.params, tip, &prev)
         .map_err(|e| io::Error::other(format!("sv2: versionbits: {e}")))?;
-    let header_timestamp = stamp.header_timestamp;
-    let bits = bitcoin::CompactTarget::from_consensus(stamp.n_bits);
     let reserve =
         (COINBASE_BASE_WU + 4 * u64::from(max_additional_size)).max(MIN_COINBASE_RESERVE_WU);
     let budget = SelectBudget {
@@ -204,6 +281,8 @@ pub(crate) fn build_stamped(
     let mut leaves = vec![[0u8; 32]];
     leaves.extend(selected.iter().map(|(_, s)| s.txid.to_byte_array()));
     let (coinbase_locktime, coinbase_sequence) = template_coinbase_timelock(&chain.params, height);
+    let n_bits = stamp.n_bits;
+    let bits = CompactTarget::from_consensus(n_bits);
     Ok(Some(Template {
         version: chain.gbt_block_version(&deployments) as u32,
         coinbase_prefix: bip34_height_script(height),
@@ -211,20 +290,16 @@ pub(crate) fn build_stamped(
         coinbase_locktime: coinbase_locktime.to_consensus_u32(),
         value_remaining: (block_subsidy(height, &chain.params) as u64).saturating_add(fees),
         coinbase_outputs: serialize(&commitment),
-        merkle_path: rbitcoin_store::merkle_branch(&leaves, 0),
-        prev_hash: header.block_hash().to_byte_array(),
-        header_timestamp,
-        n_bits: bits.to_consensus(),
+        n_bits,
         target: Target::from_compact(bits).to_le_bytes(),
-        txs: selected.into_iter().map(|(tx, _)| tx).collect(),
+        job: Job {
+            merkle_path: rbitcoin_store::merkle_branch(&leaves, 0),
+            prev_hash: prev,
+            header_timestamp: stamp.header_timestamp,
+            bits: Bits::Sent(n_bits),
+            txs: selected.into_iter().map(|(tx, _)| tx).collect(),
+        },
     }))
-}
-
-/// Timestamp and `nBits` frozen into a [`TemplateKey`] before the build.
-#[derive(Clone, Copy)]
-pub(crate) struct TemplateStamp {
-    pub header_timestamp: u32,
-    pub n_bits: u32,
 }
 
 /// One template build. Sessions that share this key share one build.
@@ -263,8 +338,8 @@ impl Default for TemplateFlight {
 }
 
 fn template_matches(key: &TemplateKey, t: &Template) -> bool {
-    t.prev_hash == key.prev_hash
-        && t.header_timestamp == key.header_timestamp
+    t.job.prev_hash == key.prev_hash
+        && t.job.header_timestamp == key.header_timestamp
         && t.n_bits == key.n_bits
 }
 
