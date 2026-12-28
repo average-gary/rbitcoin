@@ -1207,7 +1207,10 @@ fn proposal_duplicate(ctx: &RpcContext, hash: &BlockHash) -> Result<Option<&'sta
 
 /// Core `TestBlockValidity` for GBT proposal: no PoW, no UTXO write.
 pub fn gbt_check_proposal(ctx: &RpcContext, block: &Block) -> Result<(), String> {
-    ctx.chain.check_block_proposal(block).map(|_fees| ())
+    ctx.chain
+        .check_block_proposal(block)
+        .map(|_fees| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Core `getmininginfo`. `blocks`, `bestblockhash`, `bits`, `next`, and
